@@ -1,120 +1,127 @@
+# loan_default_fast_pipeline.py
 
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
 import pandas as pd
 import numpy as np
-from sklearn.pipeline import Pipeline # Added this import
-
-# Assuming df, X_test, y_test, and preprocessor are defined from previous steps.
-# To be safe, I will re-create necessary components from the previous successful run.
-df = pd.read_csv("/content/drive/MyDrive/SKILLS_LAB/loan_data.csv")
-
-# Define the feature orders and columns
-grades = ['A', 'B', 'C', 'D', 'E', 'F']
-subgrades = ['1', '2', '3', '4', '5']
-grade_subgrade_order = [g + s for g in grades for s in subgrades]
-
-numerical_features = ['annual_income', 'debt_to_income_ratio', 'credit_score', 'loan_amount', 'interest_rate']
-ordinal_features = ['grade_subgrade']
-nominal_features = ['gender', 'marital_status', 'education_level', 'employment_status', 'loan_purpose']
-drop_features = ['id']
-
-# Re-create preprocessor
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder, OrdinalEncoder
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder, PowerTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import roc_auc_score
+import matplotlib.pyplot as plt
+from sklearn.metrics import roc_curve, auc
+
+# Load dataset
+df = pd.read_csv("loan_data.csv")
+
+id_col = "id"
+target_col = "loan_paid_back"
+
+X = df.drop(columns=[target_col])
+y = df[target_col].astype(int)
+
+# Train-test split
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+# Identify numeric and categorical columns
+numeric_cols = [c for c in X.columns if c not in [id_col] and X[c].dtype.kind in "fi"]
+categorical_cols = [c for c in X.columns if c not in numeric_cols and c != id_col]
+
+# Preprocessing blocks
+numeric_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")),
+    ("power", PowerTransformer(method="yeo-johnson", standardize=False)),
+    ("scaler", StandardScaler())
+])
+
+categorical_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="constant", fill_value="__MISSING__")),
+    ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+])
 
 preprocessor = ColumnTransformer(
     transformers=[
-        ('num', StandardScaler(), numerical_features),
-        ('ord', OrdinalEncoder(categories=[grade_subgrade_order], handle_unknown='use_encoded_value', unknown_value=-1), ordinal_features),
-        ('cat', OneHotEncoder(handle_unknown='ignore', sparse_output=False), nominal_features),
-        ('drop_cols', 'drop', drop_features)
+        ("num", numeric_transformer, numeric_cols),
+        ("cat", categorical_transformer, categorical_cols)
     ],
-    remainder='passthrough'
+    remainder="drop"
 )
 
-# Separate features (X) and target (y)
-X = df.drop('loan_paid_back', axis=1)
-y = df['loan_paid_back']
+# Fast model (no tuning)
+clf = RandomForestClassifier(
+    n_estimators=200,
+    max_depth=12,
+    n_jobs=-1,
+    random_state=42,
+    class_weight="balanced_subsample"
+)
 
-# Split data (using the same random state and split size)
-from sklearn.model_selection import train_test_split
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=42, stratify=y)
-
-# Model Pipeline with Logistic Regression
-model_lr = Pipeline(steps=[
-    ('preprocessor', preprocessor),
-    # Using 'saga' solver for large datasets and potentially high dimensionality from OHE
-    ('classifier', LogisticRegression(solver='saga', max_iter=3000, random_state=42, n_jobs=-1))
+pipeline = Pipeline(steps=[
+    ("preprocessor", preprocessor),
+    ("clf", clf)
 ])
 
-# Section 3: Model Development and Tuning - Training (Logistic Regression)
-model_lr.fit(X_train, y_train)
+# Train model
+pipeline.fit(X_train.drop(columns=[id_col]), y_train)
 
-# Predict probabilities on the test set
-y_pred_proba_lr = model_lr.predict_proba(X_test)[:, 1]
+# Predict probabilities
+y_proba = pipeline.predict_proba(X_test.drop(columns=[id_col]))[:, 1]
 
-# Calculate AUC
-test_auc_lr = roc_auc_score(y_test, y_pred_proba_lr)
+# Overall AUC
+overall_auc = roc_auc_score(y_test, y_proba)
+print("Overall Test AUC:", overall_auc)
 
-print(f"\n--- Section 3: Model Development and Tuning (Logistic Regression) ---")
-print(f"Test Set AUC for Logistic Regression: {test_auc_lr:.4f}")
+# Save predictions
+pred_df = pd.DataFrame({
+    id_col: X_test[id_col],
+    "pred_proba": y_proba,
+    target_col: y_test
+})
+pred_df.to_csv("test_predictions_fast.csv", index=False)
+print("Saved predictions to test_predictions_fast.csv")
 
-# Section 4: Subgroup Analysis Setup
-# Create a DataFrame for test set results
-test_results_lr = X_test.copy()
-test_results_lr['loan_paid_back_actual'] = y_test
-test_results_lr['loan_paid_back_proba'] = y_pred_proba_lr
+# Subgroup AUC helper
+def subgroup_auc(df_part, col, y_true, y_prob):
+    data = pd.DataFrame({col: df_part[col], "y": y_true, "p": y_prob})
+    results = {}
+    for val, grp in data.groupby(col):
+        if grp["y"].nunique() < 2:
+            results[val] = np.nan
+        else:
+            results[val] = roc_auc_score(grp["y"], grp["p"])
+    return results
 
-# --- Subgroup Analysis Function ---
-def calculate_subgroup_auc(df_results, group_col, group_val):
-    """Calculates AUC for a specific subgroup."""
-    subgroup_df = df_results[df_results[group_col] == group_val]
-    if len(subgroup_df) > 1 and len(subgroup_df['loan_paid_back_actual'].unique()) > 1:
-        auc = roc_auc_score(subgroup_df['loan_paid_back_actual'], subgroup_df['loan_paid_back_proba'])
-        return auc
-    return np.nan # Not enough samples or only one class
+# Education-level subgroup
+if "education_level" in X_test.columns:
+    edu_auc = subgroup_auc(X_test, "education_level", y_test, y_proba)
+    print("\nAUC by education_level:")
+    print(pd.Series(edu_auc).dropna().sort_values(ascending=False))
 
-# --- 1. By education_level ---
-education_levels = df['education_level'].unique()
-education_auc_lr = {}
-for level in education_levels:
-    auc = calculate_subgroup_auc(test_results_lr, 'education_level', level)
-    education_auc_lr[level] = auc
+# Loan purpose subgroup (top 3 & bottom 3)
+if "loan_purpose" in X_test.columns:
+    pur_auc = subgroup_auc(X_test, "loan_purpose", y_test, y_proba)
+    pur_series = pd.Series(pur_auc).dropna().sort_values(ascending=False)
 
-# --- 2. By loan_purpose ---
-loan_purposes = df['loan_purpose'].unique()
-purpose_auc_lr = {}
-for purpose in loan_purposes:
-    auc = calculate_subgroup_auc(test_results_lr, 'loan_purpose', purpose)
-    purpose_auc_lr[purpose] = auc
+    print("\nAUC by loan_purpose:")
+    print(pur_series)
 
-# Sort and get top 3 and bottom 3
-purpose_auc_sorted_lr = {k: v for k, v in sorted(purpose_auc_lr.items(), key=lambda item: item[1], reverse=True) if not np.isnan(v)}
-top_3_purposes_lr = list(purpose_auc_sorted_lr.items())[:3]
-bottom_3_purposes_lr = list(purpose_auc_sorted_lr.items())[-3:]
+    print("\nTop 3 loan_purpose:")
+    print(pur_series.head(3))
 
-print("\n--- Section 4: Subgroup Analysis (Logistic Regression) ---")
-print("\nAUC by Education Level:")
-print(pd.Series(education_auc_lr).dropna().sort_values(ascending=False).to_string(float_format='%.4f'))
+    print("\nBottom 3 loan_purpose:")
+    print(pur_series.tail(3))
 
-print("\nAUC by Loan Purpose (Top 3):")
-print(pd.DataFrame(top_3_purposes_lr, columns=['Purpose', 'AUC']).to_string(index=False, float_format='%.4f'))
-
-print("\nAUC by Loan Purpose (Bottom 3):")
-print(pd.DataFrame(bottom_3_purposes_lr, columns=['Purpose', 'AUC']).to_string(index=False, float_format='%.4f'))
-
-#ROC curve
-from sklearn.metrics import roc_curve, auc
-import matplotlib.pyplot as plt
 
 # Calculate ROC curve
-fpr, tpr, thresholds = roc_curve(y_test, y_pred_proba_lr)
+fpr, tpr, thresholds = roc_curve(y_test, y_proba)
 roc_auc = auc(fpr, tpr)
 
 # Plot ROC curve
 plt.figure(figsize=(8, 6))
-plt.plot(fpr, tpr, color='darkorange', lw=2, label=f'ROC curve (area = {roc_auc:.2f})')
+plt.plot(fpr, tpr, color='darkorange', lw=2, label=f'ROC curve (AUC = {roc_auc:.2f})')
 plt.plot([0, 1], [0, 1], color='navy', lw=2, linestyle='--', label='Random Classifier')
 plt.xlim([0.0, 1.0])
 plt.ylim([0.0, 1.05])
